@@ -1,6 +1,7 @@
 // 난리법석 RPG 멀티플레이 서버 (Node.js + WebSocket)
 // - 공개 서버 1·2·3 (채널), 채널마다 최대 MAX_PER_CHANNEL명
 // - 플레이어 위치·모습·동작 전달, 글자 채팅, 몬스터 공유(피해·처치·위치), 음성 채팅 연결(WebRTC 신호) 전달
+// - PvP: 결투 신청·수락, 맞힌 피해, 쓰러짐, 진 사람의 아이템·금화를 이긴 사람에게 전달 (판정은 각자 게임에서)
 // - 게임 진행(레벨·아이템·저장)은 각자 브라우저에 그대로 있고, 서버는 같은 채널 사람들끼리 소식만 전해 준다
 import http from 'node:http';
 import { WebSocketServer } from 'ws';
@@ -8,7 +9,7 @@ import { WebSocketServer } from 'ws';
 const PORT = Number(process.env.PORT) || 8787;
 const CHANNELS = ['1', '2', '3'];
 const MAX_PER_CHANNEL = 40;
-const MAX_MSG_BYTES = 16 * 1024;
+const MAX_MSG_BYTES = 64 * 1024; // PvP 전리품(아이템 여러 개)이 들어갈 만큼
 const NAME_MAX = 12;
 const CHAT_MAX = 120;
 
@@ -91,7 +92,7 @@ function onMessage(p, raw) {
   switch (m.t) {
     case 's': { // 내 상태 (1초에 10번쯤)
       if (!allow(p, 's', 30)) return;
-      p.s = { x: num(m.x), y: num(m.y), z: num(m.z), yaw: num(m.yaw), a: str(m.a, 24), ar: str(m.ar, 24), hp: num(m.hp), mhp: num(m.mhp, 1), dead: !!m.dead };
+      p.s = { x: num(m.x), y: num(m.y), z: num(m.z), yaw: num(m.yaw), a: str(m.a, 24), ar: str(m.ar, 24), hp: num(m.hp), mhp: num(m.mhp, 1), dead: !!m.dead, pv: !!m.pv, du: Math.max(0, Math.round(num(m.du))) };
       broadcast(p, { t: 's', id: p.id, ...p.s });
       break;
     }
@@ -131,6 +132,18 @@ function onMessage(p, raw) {
       if (!allow(p, 'rtc', 60)) return;
       const q = channels.get(p.channel)?.get(num(m.to));
       if (q) send(q.ws, { t: 'rtc', from: p.id, data: m.data });
+      break;
+    }
+    case 'pvp': { // PvP 소식 → 받는 사람에게만 (invite · accept · decline · cancel · hit · down · loot)
+      const k = str(m.k, 12);
+      if (!['invite', 'accept', 'decline', 'cancel', 'hit', 'down', 'loot'].includes(k)) return;
+      if (!allow(p, k === 'hit' ? 'pvphit' : 'pvp', k === 'hit' ? 30 : 6)) return;
+      const q = channels.get(p.channel)?.get(num(m.to));
+      if (!q) return;
+      const out = { t: 'pvp', from: p.id, name: p.name, k };
+      if (k === 'hit') { out.d = Math.max(0, Math.min(1e7, num(m.d))); out.c = !!m.c; }
+      if (k === 'loot') { out.gold = Math.max(0, Math.min(1e12, Math.round(num(m.gold)))); out.items = Array.isArray(m.items) ? m.items.slice(0, 60) : []; }
+      send(q.ws, out);
       break;
     }
     case 'voice': // 마이크 켬/끔 알림
