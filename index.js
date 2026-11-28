@@ -9,7 +9,7 @@ import { WebSocketServer } from 'ws';
 const PORT = Number(process.env.PORT) || 8787;
 const CHANNELS = ['1', '2', '3'];
 const MAX_PER_CHANNEL = 40;
-const MAX_MSG_BYTES = 64 * 1024; // PvP 전리품(아이템 여러 개)이 들어갈 만큼
+const MAX_MSG_BYTES = 16 * 1024; // 아이템은 정리해서 보내므로 16KB면 충분
 const NAME_MAX = 12;
 const CHAT_MAX = 120;
 
@@ -18,13 +18,52 @@ const channels = new Map(CHANNELS.map((c) => [c, new Map()])); // 채널 → (id
 
 // 아주 간단한 욕설 가리기 (글자 채팅)
 const BAD = ['씨발', '시발', 'ㅅㅂ', '병신', 'ㅂㅅ', '좆', '개새', '닥쳐', '꺼져', 'fuck', 'shit'];
+// 글자·숫자만 받는다 (깊게 겹친 배열·객체를 문자열로 바꾸다 서버가 멈추지 않게)
+const prim = (v) => (typeof v === 'string' || typeof v === 'number' ? String(v) : '');
 function cleanText(t, max) {
-  let s = String(t ?? '').replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, max);
+  let s = prim(t).replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, max);
   for (const w of BAD) s = s.split(w).join('♡'.repeat(Math.min(3, w.length)));
   return s;
 }
-const num = (v, d = 0) => (Number.isFinite(+v) ? +v : d);
-const str = (v, max) => String(v ?? '').slice(0, max);
+const num = (v, d = 0) => { const n = typeof v === 'number' ? v : typeof v === 'string' ? +v : NaN; return Number.isFinite(n) ? n : d; };
+const str = (v, max) => prim(v).slice(0, max);
+const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+const word = (v, max) => prim(v).replace(/[^a-zA-Z0-9_]/g, '').slice(0, max);
+const safeText = (v, max) => cleanText(v, max).replace(/[<>&"'`\\]/g, '');
+
+// ---------- 다른 사람에게 넘길 내용은 정해진 칸만 골라 새로 만든다 (받은 객체를 그대로 넘기지 않음) ----------
+const SLOT_OK = new Set(['weapon', 'helm', 'armor', 'ring', 'amulet', 'cape', 'cloth', 'aura', 'accessory']);
+const RARITY_OK = new Set(['common', 'uncommon', 'high', 'superior', 'supreme', 'transcendent']);
+const BAD_KEY = new Set(['__proto__', 'constructor', 'prototype']);
+function cleanItem(it) {
+  if (!it || typeof it !== 'object' || Array.isArray(it) || !SLOT_OK.has(prim(it.slot))) return null;
+  const out = { slot: prim(it.slot), rarity: RARITY_OK.has(prim(it.rarity)) ? prim(it.rarity) : 'common', name: safeText(it.name, 40), ilvl: Math.round(clamp(num(it.ilvl, 1), 1, 300)) };
+  if (it.baseId) out.baseId = word(it.baseId, 32);
+  if (it.baseName) out.baseName = safeText(it.baseName, 30);
+  if (it.wtype) out.wtype = word(it.wtype, 16);
+  if (Array.isArray(it.dmg)) out.dmg = [clamp(num(it.dmg[0]), 0, 1e6), clamp(num(it.dmg[1]), 0, 1e6)];
+  if (it.armor != null) out.armor = clamp(num(it.armor), 0, 1e6);
+  out.stats = {};
+  if (it.stats && typeof it.stats === 'object' && !Array.isArray(it.stats)) {
+    for (const [k, v] of Object.entries(it.stats).slice(0, 16)) if (/^[a-zA-Z]{1,16}$/.test(k) && !BAD_KEY.has(k)) out.stats[k] = clamp(num(v), -1e6, 1e6);
+  }
+  if (it.lore) out.lore = safeText(it.lore, 120);
+  if (it.unique) out.unique = true;
+  if (it.costume) { out.costume = true; out.cos = word(it.cos, 32); }
+  out.value = clamp(num(it.value), 0, 1e9);
+  return out;
+}
+function cleanMp(l) {
+  return l.slice(0, 60).map((e) => (Array.isArray(e) ? [str(e[0], 40), num(e[1]), num(e[2]), num(e[3]), num(e[4]), str(e[5], 16)] : null)).filter(Boolean);
+}
+function cleanRtc(d) {
+  if (!d || typeof d !== 'object') return null;
+  const out = { type: word(d.type, 16) };
+  if (d.sdp) out.sdp = str(d.sdp, 8000);
+  if (d.candidate && typeof d.candidate === 'object') out.candidate = { candidate: str(d.candidate.candidate, 600), sdpMid: str(d.candidate.sdpMid, 32), sdpMLineIndex: Math.round(clamp(num(d.candidate.sdpMLineIndex), 0, 16)) };
+  return out;
+}
+const HIT_WINDOW = 15000; // 이만큼 안에 실제로 때린 상대만 '쓰러뜨림'·전리품 인정
 
 /** 모습 정보: 정해진 칸만 짧게 받아 둔다 */
 function cleanLook(l = {}) {
@@ -52,6 +91,10 @@ function broadcast(p, obj, includeSelf = false) {
 }
 
 function leave(p) {
+  // 결투 중이었으면 상대의 결투도 끝
+  const partner = p.duel && channels.get(p.channel)?.get(p.duel);
+  if (partner && partner.duel === p.id) partner.duel = 0;
+  p.duel = 0;
   const room = channels.get(p.channel);
   if (room && room.delete(p.id)) broadcast(p, { t: 'left', id: p.id });
   p.channel = null;
@@ -65,7 +108,16 @@ function allow(p, kind, perSec) {
   return ++b.n <= perSec;
 }
 
+// 어떤 메시지가 와도 서버 전체가 멈추지 않게 감싼다
 function onMessage(p, raw) {
+  try {
+    handle(p, raw);
+  } catch (err) {
+    console.error('[메시지 오류]', err?.message);
+  }
+}
+
+function handle(p, raw) {
   if (raw.length > MAX_MSG_BYTES) return;
   let m;
   try { m = JSON.parse(raw); } catch { return; }
@@ -112,7 +164,9 @@ function onMessage(p, raw) {
     }
     case 'fx': { // 공격 동작·발사체 같은 겉모습 (피해 없음)
       if (!allow(p, 'fx', 30)) return;
-      broadcast(p, { t: 'fx', id: p.id, k: str(m.k, 16), d: m.d && typeof m.d === 'object' ? m.d : null });
+      const k = str(m.k, 16);
+      const d = k === 'anim' && m.d && typeof m.d === 'object' ? { n: str(m.d.n, 24), du: clamp(num(m.d.du), 0, 10) } : null;
+      broadcast(p, { t: 'fx', id: p.id, k, d });
       break;
     }
     case 'mh': // 몬스터 피해
@@ -125,13 +179,13 @@ function onMessage(p, raw) {
       break;
     case 'mp': { // 몬스터 위치 (그 구역 대표가 보냄)
       if (!allow(p, 'mp', 12) || !Array.isArray(m.l)) return;
-      broadcast(p, { t: 'mp', id: p.id, ar: str(m.ar, 24), l: m.l.slice(0, 60) });
+      broadcast(p, { t: 'mp', id: p.id, ar: str(m.ar, 24), l: cleanMp(m.l) });
       break;
     }
     case 'rtc': { // 음성 채팅 연결 신호 → 받는 사람에게만
       if (!allow(p, 'rtc', 60)) return;
       const q = channels.get(p.channel)?.get(num(m.to));
-      if (q) send(q.ws, { t: 'rtc', from: p.id, data: m.data });
+      if (q) send(q.ws, { t: 'rtc', from: p.id, data: cleanRtc(m.data) });
       break;
     }
     case 'pvp': { // PvP 소식 → 받는 사람에게만 (invite · accept · decline · cancel · hit · down · loot)
@@ -140,9 +194,34 @@ function onMessage(p, raw) {
       if (!allow(p, k === 'hit' ? 'pvphit' : 'pvp', k === 'hit' ? 30 : 6)) return;
       const q = channels.get(p.channel)?.get(num(m.to));
       if (!q) return;
+      // 서버가 결투·때림 기록을 보고 진짜일 때만 전달한다
+      const now = Date.now();
+      const dueling = p.duel === q.id && q.duel === p.id;
       const out = { t: 'pvp', from: p.id, name: p.name, k };
-      if (k === 'hit') { out.d = Math.max(0, Math.min(1e7, num(m.d))); out.c = !!m.c; }
-      if (k === 'loot') { out.gold = Math.max(0, Math.min(1e12, Math.round(num(m.gold)))); out.items = Array.isArray(m.items) ? m.items.slice(0, 60) : []; }
+      if (k === 'invite') p.invites.set(q.id, now + 20000);
+      else if (k === 'accept') {
+        if (!((q.invites.get(p.id) || 0) > now)) return; // 상대가 신청한 적이 없으면 무시
+        q.invites.delete(p.id);
+        p.duel = q.id;
+        q.duel = p.id;
+      } else if (k === 'decline') q.invites.delete(p.id);
+      else if (k === 'cancel') {
+        if (dueling) { p.duel = 0; q.duel = 0; }
+      } else if (k === 'hit') {
+        if (!(dueling || (p.s?.pv && q.s?.pv))) return; // 결투 상대이거나 둘 다 PvP를 켰을 때만
+        out.d = clamp(num(m.d), 0, Math.max(1, (q.s?.mhp || 100) * 0.5)); // 한 번에 최대 체력의 절반까지
+        out.c = !!m.c;
+        p.hitAt.set(q.id, now);
+      } else if (k === 'down') {
+        if (!((q.hitAt.get(p.id) || 0) > now - HIT_WINDOW)) return; // 상대가 실제로 나를 때렸을 때만
+        if (dueling) { p.duel = 0; q.duel = 0; }
+      } else if (k === 'loot') {
+        if (!((q.hitAt.get(p.id) || 0) > now - HIT_WINDOW)) return;
+        if ((p.lootAt.get(q.id) || 0) > now - 20000) return; // 한 번 쓰러질 때 한 번만
+        p.lootAt.set(q.id, now);
+        out.gold = Math.round(clamp(num(m.gold), 0, 1e9));
+        out.items = Array.isArray(m.items) ? m.items.slice(0, 20).map(cleanItem).filter(Boolean) : [];
+      }
       send(q.ws, out);
       break;
     }
@@ -168,7 +247,7 @@ const server = http.createServer((req, res) => {
 
 const wss = new WebSocketServer({ server, maxPayload: MAX_MSG_BYTES });
 wss.on('connection', (ws) => {
-  const p = { id: nextId++, ws, channel: null, name: '모험가', lv: 1, look: {}, s: null, rate: {}, alive: true };
+  const p = { id: nextId++, ws, channel: null, name: '모험가', lv: 1, look: {}, s: null, rate: {}, alive: true, duel: 0, invites: new Map(), hitAt: new Map(), lootAt: new Map() };
   ws.on('pong', () => { p.alive = true; });
   ws.on('message', (data) => onMessage(p, data.toString()));
   ws.on('close', () => leave(p));
@@ -185,5 +264,9 @@ setInterval(() => {
     try { ws.ping(); } catch { /* 무시 */ }
   }
 }, 20000);
+
+// 예상하지 못한 오류가 나도 서버를 끄지 않고 기록만 남긴다
+process.on('uncaughtException', (err) => console.error('[오류]', err?.message));
+process.on('unhandledRejection', (err) => console.error('[오류]', err?.message || err));
 
 server.listen(PORT, () => console.log(`[난리법석 서버] 포트 ${PORT}에서 대기 중`));
