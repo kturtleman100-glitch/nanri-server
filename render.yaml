@@ -1,0 +1,9 @@
+# Render.com 설정: 이 폴더(저장소)를 무료 웹 서비스로 띄운다
+services:
+  - type: web
+    name: nanri-server
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /status

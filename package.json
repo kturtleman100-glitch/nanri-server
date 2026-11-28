@@ -1,0 +1,17 @@
+{
+  "name": "nanri-server",
+  "version": "1.0.0",
+  "private": true,
+  "description": "난리법석 RPG 멀티플레이 서버 (공개 서버 1·2·3, 채팅, 몬스터 공유, 음성 채팅 신호)",
+  "type": "module",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "ws": "8.18.0"
+  }
+}
