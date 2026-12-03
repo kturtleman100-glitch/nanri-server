@@ -2,6 +2,7 @@
 // - 공개 서버 1·2·3 (채널), 채널마다 최대 MAX_PER_CHANNEL명
 // - 플레이어 위치·모습·동작 전달, 글자 채팅, 몬스터 공유(피해·처치·위치), 음성 채팅 연결(WebRTC 신호) 전달
 // - PvP: 결투 신청·수락, 맞힌 피해, 쓰러짐, 진 사람의 아이템·금화를 이긴 사람에게 전달 (판정은 각자 게임에서)
+// - 임시 파티: 최대 4명, 초대·수락·나가기·내보내기, 파티 채팅, 경험치 나눔 소식, 길드 초대 전달 (서버가 파티 명단을 관리)
 // - 게임 진행(레벨·아이템·저장)은 각자 브라우저에 그대로 있고, 서버는 같은 채널 사람들끼리 소식만 전해 준다
 import http from 'node:http';
 import { WebSocketServer } from 'ws';
@@ -14,6 +15,9 @@ const NAME_MAX = 12;
 const CHAT_MAX = 120;
 
 let nextId = 1;
+let nextParty = 1;
+const PARTY_MAX = 4;
+const parties = new Map(); // 파티 id → { id, leader, members: Set }
 const channels = new Map(CHANNELS.map((c) => [c, new Map()])); // 채널 → (id → 플레이어)
 
 // 아주 간단한 욕설 가리기 (글자 채팅)
@@ -69,6 +73,7 @@ const HIT_WINDOW = 15000; // 이만큼 안에 실제로 때린 상대만 '쓰러
 function cleanLook(l = {}) {
   const out = {};
   for (const k of ['race', 'cls', 'job', 'cape', 'cloth', 'aura', 'accessory']) out[k] = str(l[k], 24);
+  out.guild = safeText(l.guild, 14); // 길드 이름 (머리 위 [길드])
   out.helmet = l.helmet !== false;
   out.height = Math.min(1.3, Math.max(0.7, num(l.height, 1)));
   return out;
@@ -90,7 +95,31 @@ function broadcast(p, obj, includeSelf = false) {
   for (const q of room.values()) if ((includeSelf || q !== p) && q.ws.readyState === q.ws.OPEN) q.ws.send(data);
 }
 
+// ---------- 임시 파티 ----------
+const partyOf = (p) => (p.party ? parties.get(p.party) : null);
+function partyState(pt, room) {
+  const members = [...pt.members].map((id) => room.get(id)).filter(Boolean).map((q) => ({ id: q.id, name: q.name, lv: q.lv }));
+  for (const m of members) { const q = room.get(m.id); if (q) send(q.ws, { t: 'party', k: 'state', leader: pt.leader, members }); }
+}
+function leaveParty(p, kicked = false) {
+  const pt = partyOf(p);
+  p.party = 0;
+  if (!pt) return;
+  const room = channels.get(p.channel);
+  pt.members.delete(p.id);
+  send(p.ws, { t: 'party', k: 'state', leader: 0, members: [], kicked });
+  if (!room) return;
+  if (pt.members.size <= 1) { // 혼자 남으면 파티 해산
+    for (const id of pt.members) { const q = room.get(id); if (q) { q.party = 0; send(q.ws, { t: 'party', k: 'state', leader: 0, members: [], ended: true }); } }
+    parties.delete(pt.id);
+    return;
+  }
+  if (pt.leader === p.id) pt.leader = [...pt.members][0];
+  partyState(pt, room);
+}
+
 function leave(p) {
+  leaveParty(p);
   // 결투 중이었으면 상대의 결투도 끝
   const partner = p.duel && channels.get(p.channel)?.get(p.duel);
   if (partner && partner.duel === p.id) partner.duel = 0;
@@ -156,6 +185,8 @@ function handle(p, raw) {
       p.lv = Math.max(1, Math.min(300, Math.round(num(m.lv, p.lv))));
       if (m.name) { const nm = cleanText(m.name, NAME_MAX); if (nm && !reservedName(nm)) p.name = nm; }
       broadcast(p, { t: 'look', id: p.id, name: p.name, lv: p.lv, look: p.look });
+      const lpt = partyOf(p);
+      if (lpt) partyState(lpt, channels.get(p.channel));
       break;
     }
     case 'chat': {
@@ -230,6 +261,58 @@ function handle(p, raw) {
       send(q.ws, out);
       break;
     }
+    case 'party': { // 임시 파티 (invite · accept · decline · leave · kick · chat · xp · ginv)
+      const k = str(m.k, 10);
+      if (!['invite', 'accept', 'decline', 'leave', 'kick', 'chat', 'xp', 'ginv'].includes(k)) return;
+      if (!allow(p, k === 'xp' ? 'pxp' : k === 'chat' ? 'pchat' : 'party', k === 'xp' ? 10 : k === 'chat' ? 2 : 6)) return;
+      const room = channels.get(p.channel);
+      const now = Date.now();
+      const err = (msg) => send(p.ws, { t: 'party', k: 'err', msg });
+      const pt = partyOf(p);
+      if (k === 'invite') {
+        const q = room.get(num(m.to));
+        if (!q || q === p) return;
+        if (pt && pt.leader !== p.id) return err('파티장만 초대할 수 있어요');
+        if (pt && pt.members.size >= PARTY_MAX) return err('파티는 최대 4명이에요');
+        if (q.party) return err(`${q.name}님은 이미 다른 파티에 있어요`);
+        p.pinvites.set(q.id, now + 30000);
+        send(q.ws, { t: 'party', k: 'invite', from: p.id, name: p.name });
+      } else if (k === 'accept') {
+        const q = room.get(num(m.to)); // 초대한 사람
+        if (!q || !((q.pinvites.get(p.id) || 0) > now)) return err('초대가 끝났어요');
+        q.pinvites.delete(p.id);
+        let qp = partyOf(q);
+        if (qp && qp.leader !== q.id) return err('초대한 사람이 파티장이 아니에요');
+        if (qp && qp.members.size >= PARTY_MAX) return err('파티가 가득 찼어요');
+        if (p.party) leaveParty(p);
+        if (!qp) { qp = { id: nextParty++, leader: q.id, members: new Set([q.id]) }; parties.set(qp.id, qp); q.party = qp.id; }
+        qp.members.add(p.id);
+        p.party = qp.id;
+        partyState(qp, room);
+      } else if (k === 'decline') {
+        const q = room.get(num(m.to));
+        if (q && q.pinvites.delete(p.id)) send(q.ws, { t: 'party', k: 'decline', from: p.id, name: p.name });
+      } else if (k === 'leave') leaveParty(p);
+      else if (k === 'kick') {
+        if (!pt || pt.leader !== p.id) return;
+        const q = room.get(num(m.to));
+        if (q && q.party === pt.id && q !== p) leaveParty(q, true);
+      } else if (k === 'chat') {
+        if (!pt) return;
+        const text = cleanText(m.text, CHAT_MAX);
+        if (!text) return;
+        p.recent = [...(p.recent || []).slice(-9), '[파티] ' + text];
+        for (const id of pt.members) { const q = room.get(id); if (q) send(q.ws, { t: 'party', k: 'chat', from: p.id, name: p.name, text }); }
+      } else if (k === 'xp') { // 몬스터를 잡았다는 소식 → 파티원이 가까우면 각자 경험치를 나눠 받는다
+        if (!pt) return;
+        const out = { t: 'party', k: 'xp', from: p.id, x: Math.round(clamp(num(m.x), 0, 1e9)), lv: Math.round(clamp(num(m.lv), 1, 300)) };
+        for (const id of pt.members) if (id !== p.id) { const q = room.get(id); if (q) send(q.ws, out); }
+      } else if (k === 'ginv') { // 길드 초대 (가입 코드 전달)
+        const q = room.get(num(m.to));
+        if (q && q !== p) send(q.ws, { t: 'party', k: 'ginv', from: p.id, name: p.name, code: word(m.code, 8), gname: safeText(m.gname, 14) });
+      }
+      break;
+    }
     case 'report': { // 신고: Render 로그에 남긴다 (신고당한 사람의 최근 채팅 10줄)
       if (!allow(p, 'report', 1)) return;
       const q = channels.get(p.channel)?.get(num(m.id));
@@ -272,7 +355,7 @@ wss.on('connection', (ws, req) => {
   ws.on('close', () => { const c = (ipCount.get(ip) || 1) - 1; if (c <= 0) ipCount.delete(ip); else ipCount.set(ip, c); });
   // 15초 안에 서버에 들어오지 않으면 연결을 끊는다
   setTimeout(() => { if (!p.channel && ws.readyState === ws.OPEN) ws.terminate(); }, 15000);
-  const p = { id: nextId++, ws, channel: null, name: '모험가', lv: 1, look: {}, s: null, rate: {}, alive: true, duel: 0, invites: new Map(), hitAt: new Map(), lootAt: new Map() };
+  const p = { id: nextId++, ws, channel: null, name: '모험가', lv: 1, look: {}, s: null, rate: {}, alive: true, duel: 0, invites: new Map(), hitAt: new Map(), lootAt: new Map(), party: 0, pinvites: new Map() };
   ws.on('pong', () => { p.alive = true; });
   ws.on('message', (data) => onMessage(p, data.toString()));
   ws.on('close', () => leave(p));
