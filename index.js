@@ -124,11 +124,13 @@ function handle(p, raw) {
   if (!m || typeof m.t !== 'string') return;
 
   if (m.t === 'join') {
+    if (!allow(p, 'join', 1)) return; // 들어오기 반복 폭주 막기
     const ch = String(m.ch);
     if (!channels.has(ch)) return send(p.ws, { t: 'error', msg: '없는 서버예요' });
     if (channels.get(ch).size >= MAX_PER_CHANNEL && p.channel !== ch) return send(p.ws, { t: 'full', ch });
     if (p.channel) leave(p);
     p.name = cleanText(m.name, NAME_MAX) || '모험가';
+    if (reservedName(p.name)) p.name = '모험가';
     p.lv = Math.max(1, Math.min(300, Math.round(num(m.lv, 1))));
     p.look = cleanLook(m.look);
     p.s = null;
@@ -152,14 +154,17 @@ function handle(p, raw) {
       if (!allow(p, 'look', 4)) return;
       p.look = cleanLook(m.look);
       p.lv = Math.max(1, Math.min(300, Math.round(num(m.lv, p.lv))));
-      if (m.name) p.name = cleanText(m.name, NAME_MAX) || p.name;
+      if (m.name) { const nm = cleanText(m.name, NAME_MAX); if (nm && !reservedName(nm)) p.name = nm; }
       broadcast(p, { t: 'look', id: p.id, name: p.name, lv: p.lv, look: p.look });
       break;
     }
     case 'chat': {
       if (!allow(p, 'chat', 2)) return;
       const text = cleanText(m.text, CHAT_MAX);
-      if (text) broadcast(p, { t: 'chat', id: p.id, name: p.name, text }, true);
+      if (text) {
+        broadcast(p, { t: 'chat', id: p.id, name: p.name, text }, true);
+        p.recent = [...(p.recent || []).slice(-9), text]; // 신고가 들어오면 확인할 최근 10줄 (메모리에만)
+      }
       break;
     }
     case 'fx': { // 공격 동작·발사체 같은 겉모습 (피해 없음)
@@ -225,6 +230,12 @@ function handle(p, raw) {
       send(q.ws, out);
       break;
     }
+    case 'report': { // 신고: Render 로그에 남긴다 (신고당한 사람의 최근 채팅 10줄)
+      if (!allow(p, 'report', 1)) return;
+      const q = channels.get(p.channel)?.get(num(m.id));
+      if (q) console.log('[신고]', JSON.stringify({ at: new Date().toISOString(), ch: p.channel, from: p.name, target: q.name, recent: q.recent || [] }));
+      break;
+    }
     case 'voice': // 마이크 켬/끔 알림
       if (!allow(p, 'voice', 4)) return;
       broadcast(p, { t: 'voice', id: p.id, on: !!m.on });
@@ -246,7 +257,21 @@ const server = http.createServer((req, res) => {
 });
 
 const wss = new WebSocketServer({ server, maxPayload: MAX_MSG_BYTES });
-wss.on('connection', (ws) => {
+// IP당 동시 연결 수 제한 (Render는 프록시 뒤라 x-forwarded-for의 첫 값) (보안 S3)
+const MAX_PER_IP = 5;
+const ipCount = new Map();
+// 운영자인 척하는 이름 막기 (보안 S6)
+const RESERVED = ['시스템', '관리자', '운영자', '운영', '공지', 'gm', 'admin', 'system', 'mod', 'moderator', '난리법석'];
+const reservedName = (n) => { const s = n.replace(/[\s._\-·]/g, '').toLowerCase(); return RESERVED.some((r) => s.includes(r)); };
+
+wss.on('connection', (ws, req) => {
+  const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
+  const n = (ipCount.get(ip) || 0) + 1;
+  if (n > MAX_PER_IP) { ws.close(1008, 'too many'); return; }
+  ipCount.set(ip, n);
+  ws.on('close', () => { const c = (ipCount.get(ip) || 1) - 1; if (c <= 0) ipCount.delete(ip); else ipCount.set(ip, c); });
+  // 15초 안에 서버에 들어오지 않으면 연결을 끊는다
+  setTimeout(() => { if (!p.channel && ws.readyState === ws.OPEN) ws.terminate(); }, 15000);
   const p = { id: nextId++, ws, channel: null, name: '모험가', lv: 1, look: {}, s: null, rate: {}, alive: true, duel: 0, invites: new Map(), hitAt: new Map(), lootAt: new Map() };
   ws.on('pong', () => { p.alive = true; });
   ws.on('message', (data) => onMessage(p, data.toString()));
