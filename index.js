@@ -41,7 +41,7 @@ const RARITY_OK = new Set(['common', 'uncommon', 'high', 'superior', 'supreme', 
 const BAD_KEY = new Set(['__proto__', 'constructor', 'prototype']);
 function cleanItem(it) {
   if (!it || typeof it !== 'object' || Array.isArray(it) || !SLOT_OK.has(prim(it.slot))) return null;
-  const out = { slot: prim(it.slot), rarity: RARITY_OK.has(prim(it.rarity)) ? prim(it.rarity) : 'common', name: safeText(it.name, 40), ilvl: Math.round(clamp(num(it.ilvl, 1), 1, 300)) };
+  const out = { slot: prim(it.slot), rarity: RARITY_OK.has(prim(it.rarity)) ? prim(it.rarity) : 'common', name: safeText(it.name, 40), ilvl: Math.round(clamp(num(it.ilvl, 1), 1, 500)) };
   if (it.baseId) out.baseId = word(it.baseId, 32);
   if (it.baseName) out.baseName = safeText(it.baseName, 30);
   if (it.wtype) out.wtype = word(it.wtype, 16);
@@ -160,7 +160,7 @@ function handle(p, raw) {
     if (p.channel) leave(p);
     p.name = cleanText(m.name, NAME_MAX) || '모험가';
     if (reservedName(p.name)) p.name = '모험가';
-    p.lv = Math.max(1, Math.min(300, Math.round(num(m.lv, 1))));
+    p.lv = Math.max(1, Math.min(500, Math.round(num(m.lv, 1))));
     p.look = cleanLook(m.look);
     p.s = null;
     p.channel = ch;
@@ -182,7 +182,7 @@ function handle(p, raw) {
     case 'look': { // 모습·레벨·이름이 바뀜
       if (!allow(p, 'look', 4)) return;
       p.look = cleanLook(m.look);
-      p.lv = Math.max(1, Math.min(300, Math.round(num(m.lv, p.lv))));
+      p.lv = Math.max(1, Math.min(500, Math.round(num(m.lv, p.lv))));
       if (m.name) { const nm = cleanText(m.name, NAME_MAX); if (nm && !reservedName(nm)) p.name = nm; }
       broadcast(p, { t: 'look', id: p.id, name: p.name, lv: p.lv, look: p.look });
       const lpt = partyOf(p);
@@ -305,7 +305,7 @@ function handle(p, raw) {
         for (const id of pt.members) { const q = room.get(id); if (q) send(q.ws, { t: 'party', k: 'chat', from: p.id, name: p.name, text }); }
       } else if (k === 'xp') { // 몬스터를 잡았다는 소식 → 파티원이 가까우면 각자 경험치를 나눠 받는다
         if (!pt) return;
-        const out = { t: 'party', k: 'xp', from: p.id, x: Math.round(clamp(num(m.x), 0, 1e9)), lv: Math.round(clamp(num(m.lv), 1, 300)) };
+        const out = { t: 'party', k: 'xp', from: p.id, x: Math.round(clamp(num(m.x), 0, 1e9)), lv: Math.round(clamp(num(m.lv), 1, 500)) };
         for (const id of pt.members) if (id !== p.id) { const q = room.get(id); if (q) send(q.ws, out); }
       } else if (k === 'ginv') { // 길드 초대 (가입 코드 전달)
         const q = room.get(num(m.to));
