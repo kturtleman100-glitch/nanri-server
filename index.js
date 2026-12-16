@@ -28,6 +28,20 @@ async function verifyAdmin(sec, user, tok) {
 }
 const bans = new Map(); // 'd:기기' · 'u:계정' → 풀리는 시각 (서버를 다시 켜면 비지만 게임 저장소에도 기록됨)
 const bannedUntil = (p) => Math.max(bans.get('d:' + p.dev) || 0, p.acc ? bans.get('u:' + p.acc) || 0 : 0);
+// 관리자에게 접속 중인 사람 목록 (모든 서버 · 아이디 포함) — 관리자에게만 보낸다
+const allPlayers = () => [...channels.values()].flatMap((r) => [...r.values()]);
+const findPlayer = (id) => { for (const r of channels.values()) { const q = r.get(id); if (q) return q; } return null; };
+let whoTimer = null;
+function sendWho() { // 들어오고 나갈 때마다 (0.5초 모아서)
+  if (whoTimer) return;
+  whoTimer = setTimeout(() => {
+    whoTimer = null;
+    const admins = allPlayers().filter((q) => q.admin);
+    if (!admins.length) return;
+    const list = allPlayers().map((q) => ({ id: q.id, ch: q.channel, name: q.name, lv: q.lv, acc: q.acc || '' }));
+    for (const a of admins) send(a.ws, { t: 'admr', k: 'who', list });
+  }, 500);
+}
 function kickBanned(p, until) {
   send(p.ws, { t: 'banned', until });
   setTimeout(() => { try { p.ws.close(4003, 'banned'); } catch { /* 무시 */ } }, 800);
@@ -147,7 +161,7 @@ function leave(p) {
   if (partner && partner.duel === p.id) partner.duel = 0;
   p.duel = 0;
   const room = channels.get(p.channel);
-  if (room && room.delete(p.id)) broadcast(p, { t: 'left', id: p.id });
+  if (room && room.delete(p.id)) { broadcast(p, { t: 'left', id: p.id }); sendWho(); }
   p.channel = null;
 }
 
@@ -198,6 +212,7 @@ function handle(p, raw) {
     room.set(p.id, p);
     send(p.ws, { t: 'welcome', id: p.id, ch, players: [...room.values()].filter((q) => q !== p).map(publicInfo) });
     broadcast(p, { t: 'joined', p: publicInfo(p) });
+    sendWho();
     return;
   }
   if (!p.channel) return;
@@ -215,6 +230,7 @@ function handle(p, raw) {
       p.lv = Math.max(1, Math.min(500, Math.round(num(m.lv, p.lv))));
       if (m.name) { const nm = cleanText(m.name, NAME_MAX); if (nm && !reservedName(nm)) p.name = nm; }
       broadcast(p, { t: 'look', id: p.id, name: p.name, lv: p.lv, look: p.look });
+      sendWho(); // 관리자 목록의 레벨·이름도 바로
       const lpt = partyOf(p);
       if (lpt) partyState(lpt, channels.get(p.channel));
       break;
@@ -360,6 +376,7 @@ function handle(p, raw) {
         p.admin = ok;
         p.admCred = ok ? { p_secret: sec, p_user: user, p_token: tok } : null;
         send(p.ws, { t: 'admr', k: 'auth', ok });
+        if (ok) sendWho();
         console.log(`[관리자 확인] ${p.name}: ${ok ? '맞음' : '아님'}`);
       });
       break;
@@ -368,8 +385,8 @@ function handle(p, raw) {
       if (!p.admin) return send(p.ws, { t: 'admr', k: 'err', msg: '서버가 아직 관리자로 확인하지 않았어요' });
       if (!allow(p, 'adm', 8)) return;
       const k = str(m.k, 8);
-      const q = channels.get(p.channel)?.get(num(m.to));
-      if (!q || q === p) return send(p.ws, { t: 'admr', k: 'err', msg: '그 사람이 이 서버에 없어요' });
+      const q = findPlayer(num(m.to)); // 관리자는 다른 서버(1·2·3) 사람도 관리할 수 있다
+      if (!q || q === p) return send(p.ws, { t: 'admr', k: 'err', msg: '그 사람이 지금 접속해 있지 않아요' });
       const out = { t: 'adm', k, by: p.name, from: p.id };
       let msg = '';
       if (k === 'lv') { out.n = Math.round(clamp(num(m.n), -500, 500)); if (!out.n) return; msg = `${q.name}님 레벨 ${out.n > 0 ? '+' : ''}${out.n}`; }
@@ -398,7 +415,7 @@ function handle(p, raw) {
       const a = p.admInv, to = num(m.to);
       if (!a || a.from !== to || Date.now() - a.at > 15000) return;
       p.admInv = null;
-      const q = channels.get(p.channel)?.get(to);
+      const q = findPlayer(to);
       if (!q?.admin) return;
       const items = (Array.isArray(m.items) ? m.items : []).slice(0, 150)
         .map((i) => (i && typeof i === 'object' ? { uid: str(i.uid, 40), name: safeText(i.name, 40), rarity: RARITY_OK.has(prim(i.rarity)) ? prim(i.rarity) : 'common', eq: i.eq ? 1 : 0 } : null))
