@@ -38,7 +38,7 @@ function sendWho() { // 들어오고 나갈 때마다 (0.5초 모아서)
     whoTimer = null;
     const admins = allPlayers().filter((q) => q.admin);
     if (!admins.length) return;
-    const list = allPlayers().map((q) => ({ id: q.id, ch: q.channel, name: q.name, lv: q.lv, acc: q.acc || '' }));
+    const list = allPlayers().map((q) => ({ id: q.id, ch: q.channel, name: q.name, lv: q.lv, acc: q.acc || '', dev: q.dev || '' }));
     for (const a of admins) send(a.ws, { t: 'admr', k: 'who', list });
   }, 500);
 }
