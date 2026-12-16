@@ -10,6 +10,28 @@ import { WebSocketServer } from 'ws';
 const PORT = Number(process.env.PORT) || 8787;
 const CHANNELS = ['1', '2', '3'];
 const MAX_PER_CHANNEL = 40;
+
+// ---------- 12-16 관리자: 게임 저장소(Supabase, 은규 계정)에 관리자인지·정지인지 물어본다 (공개 키만 씀) ----------
+const SB_URL = process.env.SB_URL || 'https://xvwmwggiwugrexqukvyr.supabase.co';
+const SB_KEY = process.env.SB_KEY || 'sb_publishable_buGd_MEDw5DkiS_mdQaZug_zadYcmIW';
+async function sbRpc(fn, body) {
+  const res = await fetch(`${SB_URL}/rest/v1/rpc/${fn}`, { method: 'POST', headers: { apikey: SB_KEY, Authorization: `Bearer ${SB_KEY}`, 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: AbortSignal.timeout(8000) });
+  const t = await res.text();
+  let j = null; try { j = t ? JSON.parse(t) : null; } catch { /* 무시 */ }
+  if (!res.ok) throw new Error(j?.message || `HTTP ${res.status}`);
+  return j;
+}
+async function verifyAdmin(sec, user, tok) {
+  if (sec.length >= 32) { try { if ((await sbRpc('admin_claim', { p_secret: sec })) === true) return true; } catch { /* 무시 */ } }
+  if (user && tok) { try { const d = await sbRpc('acct_load', { p_user: user, p_token: tok }); if (d?.admin === true) return true; } catch { /* 무시 */ } }
+  return false;
+}
+const bans = new Map(); // 'd:기기' · 'u:계정' → 풀리는 시각 (서버를 다시 켜면 비지만 게임 저장소에도 기록됨)
+const bannedUntil = (p) => Math.max(bans.get('d:' + p.dev) || 0, p.acc ? bans.get('u:' + p.acc) || 0 : 0);
+function kickBanned(p, until) {
+  send(p.ws, { t: 'banned', until });
+  setTimeout(() => { try { p.ws.close(4003, 'banned'); } catch { /* 무시 */ } }, 800);
+}
 const MAX_MSG_BYTES = 16 * 1024; // 아이템은 정리해서 보내므로 16KB면 충분
 const NAME_MAX = 12;
 const CHAT_MAX = 120;
@@ -162,6 +184,14 @@ function handle(p, raw) {
     if (reservedName(p.name)) p.name = '모험가';
     p.lv = Math.max(1, Math.min(500, Math.round(num(m.lv, 1))));
     p.look = cleanLook(m.look);
+    p.dev = word(m.dev, 64);
+    p.acc = str(m.acc, 40).trim().toLowerCase();
+    const bu = bannedUntil(p);
+    if (bu > Date.now()) return kickBanned(p, bu);
+    if (p.dev && !p.banChecked) { // 게임 저장소의 정지 기록도 확인 (기다리지 않고)
+      p.banChecked = true;
+      sbRpc('ban_check', { p_dev: p.dev, p_user: p.acc }).then((r) => { const u = r?.until ? Date.parse(r.until) : 0; if (u > Date.now()) kickBanned(p, u); }).catch(() => {});
+    }
     p.s = null;
     p.channel = ch;
     const room = channels.get(ch);
@@ -323,6 +353,59 @@ function handle(p, raw) {
       if (!allow(p, 'voice', 4)) return;
       broadcast(p, { t: 'voice', id: p.id, on: !!m.on });
       break;
+    case 'admauth': { // 12-16 관리자라고 알림 → 게임 저장소에 확인
+      if (!allow(p, 'admauth', 1)) return;
+      const sec = str(m.sec, 128), user = str(m.user, 40), tok = str(m.tok, 128);
+      verifyAdmin(sec, user, tok).then((ok) => {
+        p.admin = ok;
+        p.admCred = ok ? { p_secret: sec, p_user: user, p_token: tok } : null;
+        send(p.ws, { t: 'admr', k: 'auth', ok });
+        console.log(`[관리자 확인] ${p.name}: ${ok ? '맞음' : '아님'}`);
+      });
+      break;
+    }
+    case 'adm': { // 관리자 → 플레이어 (레벨·아이템·직업·정지)
+      if (!p.admin) return send(p.ws, { t: 'admr', k: 'err', msg: '서버가 아직 관리자로 확인하지 않았어요' });
+      if (!allow(p, 'adm', 8)) return;
+      const k = str(m.k, 8);
+      const q = channels.get(p.channel)?.get(num(m.to));
+      if (!q || q === p) return send(p.ws, { t: 'admr', k: 'err', msg: '그 사람이 이 서버에 없어요' });
+      const out = { t: 'adm', k, by: p.name, from: p.id };
+      let msg = '';
+      if (k === 'lv') { out.n = Math.round(clamp(num(m.n), -500, 500)); if (!out.n) return; msg = `${q.name}님 레벨 ${out.n > 0 ? '+' : ''}${out.n}`; }
+      else if (k === 'item') { out.item = cleanItem(m.item); if (!out.item) return; msg = `${q.name}님에게 「${out.item.name}」을(를) 줬어요`; }
+      else if (k === 'take') { out.uid = str(m.uid, 40); if (!out.uid) return; msg = `${q.name}님의 아이템을 빼앗았어요`; }
+      else if (k === 'inv') q.admInv = { from: p.id, at: Date.now() };
+      else if (k === 'job') msg = `${q.name}님의 직업을 지웠어요 (초보자)`;
+      else if (k === 'ban') {
+        const days = 7, until = Date.now() + days * 864e5;
+        if (q.dev) bans.set('d:' + q.dev, until);
+        if (q.acc) bans.set('u:' + q.acc, until);
+        console.log(`[정지] ${p.name} → ${q.name} ${days}일`);
+        sbRpc('ban_set', { ...p.admCred, p_dev: q.dev || `x${q.id}-${Date.now()}`, p_uname: q.acc, p_name: q.name, p_days: days })
+          .then(() => send(p.ws, { t: 'admr', k: 'done', msg: `${q.name}님을 7일 정지했어요` }))
+          .catch((e) => send(p.ws, { t: 'admr', k: 'done', msg: `${q.name}님을 7일 정지했어요 (게임 저장소 기록 실패: ${e.message})` }));
+        kickBanned(q, until);
+        return;
+      } else return;
+      send(q.ws, out);
+      if (msg) send(p.ws, { t: 'admr', k: 'done', msg });
+      console.log(`[관리자] ${p.name} → ${q.name}: ${k}`);
+      break;
+    }
+    case 'admr': { // 플레이어 → 관리자 (빼앗을 아이템 고르기용 가방 목록)
+      if (!allow(p, 'admr', 2)) return;
+      const a = p.admInv, to = num(m.to);
+      if (!a || a.from !== to || Date.now() - a.at > 15000) return;
+      p.admInv = null;
+      const q = channels.get(p.channel)?.get(to);
+      if (!q?.admin) return;
+      const items = (Array.isArray(m.items) ? m.items : []).slice(0, 150)
+        .map((i) => (i && typeof i === 'object' ? { uid: str(i.uid, 40), name: safeText(i.name, 40), rarity: RARITY_OK.has(prim(i.rarity)) ? prim(i.rarity) : 'common', eq: i.eq ? 1 : 0 } : null))
+        .filter((i) => i && i.uid);
+      send(q.ws, { t: 'admr', k: 'inv', from: p.id, items });
+      break;
+    }
     default:
   }
 }
