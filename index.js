@@ -196,6 +196,10 @@ function handle(p, raw) {
     if (p.channel) leave(p);
     p.name = cleanText(m.name, NAME_MAX) || '모험가';
     if (reservedName(p.name)) p.name = '모험가';
+    // 동시 접속 중 같은 닉네임 중복 차단 (다른 사람이 이미 쓰고 있으면 고유 번호 표시로 구분)
+    const nk = p.name.toLowerCase().replace(/\s+/g, '');
+    const dup = [...channels.values()].flatMap((r) => [...r.values()]).some((q) => q !== p && q.dev !== p.dev && q.name.toLowerCase().replace(/\s+/g, '') === nk);
+    if (dup && nk !== '모험가') p.name = `${p.name.slice(0, 9)}#${p.id % 100}`;
     p.lv = Math.max(1, Math.min(500, Math.round(num(m.lv, 1))));
     p.look = cleanLook(m.look);
     p.dev = word(m.dev, 64);
@@ -237,8 +241,18 @@ function handle(p, raw) {
     }
     case 'chat': {
       if (!allow(p, 'chat', 2)) return;
+      if ((p.mutedUntil || 0) > Date.now()) return send(p.ws, { t: 'admr', k: 'err', msg: '채팅이 금지된 상태예요' });
       const text = cleanText(m.text, CHAT_MAX);
       if (text) {
+        const digits = text.replace(/\D/g, '');
+        const hasPii = /01[016789]\d{6,8}/.test(digits) || digits.length >= 9 || /(https?:\/\/|www\.|@)/i.test(text);
+        if (hasPii) {
+          p.badChat = (p.badChat || 0) + 1;
+          send(p.ws, { t: 'admr', k: 'err', msg: '🛡️ 개인정보나 링크는 채팅에 보낼 수 없어요' });
+          if (p.badChat >= 3) { p.mutedUntil = Date.now() + 10 * 60000; p.badChat = 0; send(p.ws, { t: 'adm', k: 'mute', until: p.mutedUntil, by: '안전 시스템' }); }
+          break;
+        }
+        p.badChat = 0;
         broadcast(p, { t: 'chat', id: p.id, name: p.name, text }, true);
         p.recent = [...(p.recent || []).slice(-9), text]; // 신고가 들어오면 확인할 최근 10줄 (메모리에만)
       }
@@ -394,14 +408,34 @@ function handle(p, raw) {
       else if (k === 'take') { out.uid = str(m.uid, 40); if (!out.uid) return; msg = `${q.name}님의 아이템을 빼앗았어요`; }
       else if (k === 'inv') q.admInv = { from: p.id, at: Date.now() };
       else if (k === 'job') msg = `${q.name}님의 직업을 지웠어요 (초보자)`;
-      else if (k === 'ban') {
-        const days = 7, until = Date.now() + days * 864e5;
+      else if (k === 'kick') {
+        out.reason = safeText(m.reason, 40) || '관리자 추방';
+        send(q.ws, out);
+        send(p.ws, { t: 'admr', k: 'done', msg: `👢 ${q.name}님을 서버에서 추방했어요` });
+        console.log(`[추방] ${p.name} → ${q.name}`);
+        leave(q);
+        return;
+      } else if (k === 'mute') {
+        const until = Math.max(0, Math.min(Date.now() + 7 * 864e5, num(m.until, 0)));
+        q.mutedUntil = until;
+        out.until = until;
+        msg = until > Date.now() ? `🔇 ${q.name}님의 채팅을 금지했어요` : `🔊 ${q.name}님의 채팅 금지를 풀었어요`;
+      } else if (k === 'tp') {
+        out.x = clamp(num(m.x), -2000, 2000);
+        out.y = clamp(num(m.y), -100, 500);
+        out.z = clamp(num(m.z), -2000, 2000);
+        out.area = str(m.area, 24) || 'overworld';
+        msg = `✨ ${q.name}님을 (${Math.round(out.x)}, ${Math.round(out.z)})로 이동시켰어요`;
+      } else if (k === 'ban') {
+        const days = Math.max(1, Math.min(3650, Math.round(num(m.days, 7))));
+        const until = Date.now() + days * 864e5;
         if (q.dev) bans.set('d:' + q.dev, until);
         if (q.acc) bans.set('u:' + q.acc, until);
-        console.log(`[정지] ${p.name} → ${q.name} ${days}일`);
+        const label = days >= 365 ? '영구 차단' : `${days}일 정지`;
+        console.log(`[정지] ${p.name} → ${q.name} ${label}`);
         sbRpc('ban_set', { ...p.admCred, p_dev: q.dev || `x${q.id}-${Date.now()}`, p_uname: q.acc, p_name: q.name, p_days: days })
-          .then(() => send(p.ws, { t: 'admr', k: 'done', msg: `${q.name}님을 7일 정지했어요` }))
-          .catch((e) => send(p.ws, { t: 'admr', k: 'done', msg: `${q.name}님을 7일 정지했어요 (게임 저장소 기록 실패: ${e.message})` }));
+          .then(() => send(p.ws, { t: 'admr', k: 'done', msg: `${q.name}님을 ${label}했어요` }))
+          .catch((e) => send(p.ws, { t: 'admr', k: 'done', msg: `${q.name}님을 ${label}했어요 (게임 저장소 기록 실패: ${e.message})` }));
         kickBanned(q, until);
         return;
       } else return;
