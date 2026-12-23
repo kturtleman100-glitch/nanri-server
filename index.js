@@ -77,20 +77,24 @@ const RARITY_OK = new Set(['common', 'uncommon', 'high', 'superior', 'supreme', 
 const BAD_KEY = new Set(['__proto__', 'constructor', 'prototype']);
 function cleanItem(it) {
   if (!it || typeof it !== 'object' || Array.isArray(it) || !SLOT_OK.has(prim(it.slot))) return null;
-  const out = { slot: prim(it.slot), rarity: RARITY_OK.has(prim(it.rarity)) ? prim(it.rarity) : 'common', name: safeText(it.name, 40), ilvl: Math.round(clamp(num(it.ilvl, 1), 1, 500)) };
+  const out = { slot: prim(it.slot), rarity: RARITY_OK.has(prim(it.rarity)) ? prim(it.rarity) : 'common', name: safeText(it.name, 40), ilvl: Math.round(clamp(num(it.ilvl, 1), 1, 1000)) };
   if (it.baseId) out.baseId = word(it.baseId, 32);
   if (it.baseName) out.baseName = safeText(it.baseName, 30);
   if (it.wtype) out.wtype = word(it.wtype, 16);
-  if (Array.isArray(it.dmg)) out.dmg = [clamp(num(it.dmg[0]), 0, 1e6), clamp(num(it.dmg[1]), 0, 1e6)];
-  if (it.armor != null) out.armor = clamp(num(it.armor), 0, 1e6);
+  if (Array.isArray(it.dmg)) out.dmg = [clamp(num(it.dmg[0]), 0, 1e9), clamp(num(it.dmg[1]), 0, 1e9)];
+  if (it.armor != null) out.armor = clamp(num(it.armor), 0, 1e9);
   out.stats = {};
   if (it.stats && typeof it.stats === 'object' && !Array.isArray(it.stats)) {
-    for (const [k, v] of Object.entries(it.stats).slice(0, 16)) if (/^[a-zA-Z]{1,16}$/.test(k) && !BAD_KEY.has(k)) out.stats[k] = clamp(num(v), -1e6, 1e6);
+    for (const [k, v] of Object.entries(it.stats).slice(0, 16)) if (/^[a-zA-Z]{1,16}$/.test(k) && !BAD_KEY.has(k)) out.stats[k] = clamp(num(v), -1e9, 1e9);
   }
   if (it.lore) out.lore = safeText(it.lore, 120);
   if (it.unique) out.unique = true;
+  const plus = Math.round(clamp(num(it.plus), 0, 1e9));
+  if (plus > 0 && !it.costume) out.plus = plus;
+  const elem = word(it.elem, 12);
+  if (['fire', 'ice', 'lightning', 'poison', 'star'].includes(elem) && out.slot === 'weapon') out.elem = elem;
   if (it.costume) { out.costume = true; out.cos = word(it.cos, 32); }
-  out.value = clamp(num(it.value), 0, 1e9);
+  out.value = clamp(num(it.value), 0, 1e12);
   return out;
 }
 function cleanMp(l) {
@@ -200,7 +204,7 @@ function handle(p, raw) {
     const nk = p.name.toLowerCase().replace(/\s+/g, '');
     const dup = [...channels.values()].flatMap((r) => [...r.values()]).some((q) => q !== p && q.dev !== p.dev && q.name.toLowerCase().replace(/\s+/g, '') === nk);
     if (dup && nk !== '모험가') p.name = `${p.name.slice(0, 9)}#${p.id % 100}`;
-    p.lv = Math.max(1, Math.min(500, Math.round(num(m.lv, 1))));
+    p.lv = Math.max(1, Math.min(1000, Math.round(num(m.lv, 1))));
     p.look = cleanLook(m.look);
     p.dev = word(m.dev, 64);
     p.acc = str(m.acc, 40).trim().toLowerCase();
@@ -231,7 +235,7 @@ function handle(p, raw) {
     case 'look': { // 모습·레벨·이름이 바뀜
       if (!allow(p, 'look', 4)) return;
       p.look = cleanLook(m.look);
-      p.lv = Math.max(1, Math.min(500, Math.round(num(m.lv, p.lv))));
+      p.lv = Math.max(1, Math.min(1000, Math.round(num(m.lv, p.lv))));
       if (m.name) { const nm = cleanText(m.name, NAME_MAX); if (nm && !reservedName(nm)) p.name = nm; }
       broadcast(p, { t: 'look', id: p.id, name: p.name, lv: p.lv, look: p.look });
       sendWho(); // 관리자 목록의 레벨·이름도 바로
@@ -365,7 +369,7 @@ function handle(p, raw) {
         for (const id of pt.members) { const q = room.get(id); if (q) send(q.ws, { t: 'party', k: 'chat', from: p.id, name: p.name, text }); }
       } else if (k === 'xp') { // 몬스터를 잡았다는 소식 → 파티원이 가까우면 각자 경험치를 나눠 받는다
         if (!pt) return;
-        const out = { t: 'party', k: 'xp', from: p.id, x: Math.round(clamp(num(m.x), 0, 1e9)), lv: Math.round(clamp(num(m.lv), 1, 500)) };
+        const out = { t: 'party', k: 'xp', from: p.id, x: Math.round(clamp(num(m.x), 0, 1e9)), lv: Math.round(clamp(num(m.lv), 1, 1000)) };
         for (const id of pt.members) if (id !== p.id) { const q = room.get(id); if (q) send(q.ws, out); }
       } else if (k === 'ginv') { // 길드 초대 (가입 코드 전달)
         const q = room.get(num(m.to));
@@ -403,7 +407,7 @@ function handle(p, raw) {
       if (!q || q === p) return send(p.ws, { t: 'admr', k: 'err', msg: '그 사람이 지금 접속해 있지 않아요' });
       const out = { t: 'adm', k, by: p.name, from: p.id };
       let msg = '';
-      if (k === 'lv') { out.n = Math.round(clamp(num(m.n), -500, 500)); if (!out.n) return; msg = `${q.name}님 레벨 ${out.n > 0 ? '+' : ''}${out.n}`; }
+      if (k === 'lv') { out.n = Math.round(clamp(num(m.n), -1000, 1000)); if (!out.n) return; msg = `${q.name}님 레벨 ${out.n > 0 ? '+' : ''}${out.n}`; }
       else if (k === 'item') { out.item = cleanItem(m.item); if (!out.item) return; msg = `${q.name}님에게 「${out.item.name}」을(를) 줬어요`; }
       else if (k === 'take') { out.uid = str(m.uid, 40); if (!out.uid) return; msg = `${q.name}님의 아이템을 빼앗았어요`; }
       else if (k === 'inv') q.admInv = { from: p.id, at: Date.now() };
